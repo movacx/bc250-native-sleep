@@ -1,0 +1,18 @@
+[package]
+name = "bc250-native-sleep"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Universal native S3 sleep, hibernation, and USB wake support for the AMD BC-250 across Linux distributions"
+repository = "https://github.com/movacx/bc250-native-sleep"
+
+[[bin]]
+name = "bc250-native-sleep"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

@@ -1,0 +1,8 @@
+/target/
+**/*.rs.bk
+*.o
+*.ko
+*.mod*
+*.order
+*.symvers
+.tmp_versions/

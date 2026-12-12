@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=BC-250 native sleep boot preflight and BIOS recovery
+After=local-fs.target systemd-modules-load.service
+Before=sleep.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/bc250-native-sleep boot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
