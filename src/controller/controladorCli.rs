@@ -15,6 +15,7 @@ pub fn despachar(argumentos: &[String]) -> Result<i32, String> {
 
     match comando {
         "sleep" => servicioSuspension::suspenderSistema().map(|()| 0),
+        "hibernate" => servicioSuspension::hibernarSistema().map(|()| 0),
         "boot" => servicioSuspension::ejecutarVerificacionArranque().map(|()| 0),
         "poweroff" => {
             servicioApagado::apagarConDespertarUsb();

@@ -582,6 +582,14 @@ fn ejecutarHibernacion(config: &ConfiguracionSuspension) -> Result<(), String> {
     }
 }
 
+pub fn hibernarSistema() -> Result<(), String> {
+    if !esPlacaBc250(Path::new(RUTA_DMI_PLACA)) {
+        return Err("Esta placa no es una AMD BC-250.".to_string());
+    }
+    let config = cargarConfiguracion();
+    ejecutarHibernacion(&config)
+}
+
 pub fn suspenderSistema() -> Result<(), String> {
     if !esPlacaBc250(Path::new(RUTA_DMI_PLACA)) {
         return Err("Esta placa no es una AMD BC-250.".to_string());

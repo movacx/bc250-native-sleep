@@ -83,6 +83,7 @@ pub fn renderizarAyuda() -> String {
         "bc250-native-sleep {VERSION}\n\n\
          Uso:\n\
            bc250-native-sleep sleep                    Suspender ahora (S3 o hibernacion)\n\
+           bc250-native-sleep hibernate                Hibernar ahora (S4 con despertar USB)\n\
            bc250-native-sleep boot                     Ejecutar verificacion de arranque y BIOS\n\
            bc250-native-sleep poweroff                 Apagar dejando despertar por USB/mando\n\
            bc250-native-sleep status [--json]          Mostrar estado actual del sistema\n\

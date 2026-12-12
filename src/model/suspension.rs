@@ -8,6 +8,7 @@ pub const RUTA_BINARIO: &str = "/usr/local/bin/bc250-native-sleep";
 pub const RUTA_ACPI_CPIO: &str = "/boot/bc250-s3.cpio";
 pub const RUTA_SERVICIO_ARRANQUE: &str = "/etc/systemd/system/bc250-native-sleep-boot.service";
 pub const RUTA_DROPIN_SUSPENDER: &str = "/etc/systemd/system/systemd-suspend.service.d/bc250-native-sleep.conf";
+pub const RUTA_DROPIN_HIBERNAR: &str = "/etc/systemd/system/systemd-hibernate.service.d/bc250-native-sleep.conf";
 pub const RUTA_DROPIN_APAGAR: &str = "/etc/systemd/system/systemd-poweroff.service.d/bc250-native-sleep.conf";
 pub const RUTA_DMI_PLACA: &str = "/sys/class/dmi/id/board_name";
 pub const RUTA_DMI_BIOS: &str = "/sys/class/dmi/id/bios_version";

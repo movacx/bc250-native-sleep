@@ -8,7 +8,8 @@ use crate::model::plataforma::{
 };
 use crate::model::suspension::{
     EstadoParcheEfi, ModoApagado, ModoSuspension, DIR_CONFIG, RUTA_ACPI_CPIO, RUTA_BINARIO,
-    RUTA_DMI_PLACA, RUTA_DROPIN_APAGAR, RUTA_DROPIN_SUSPENDER, RUTA_SERVICIO_ARRANQUE, VERSION,
+    RUTA_DMI_PLACA, RUTA_DROPIN_APAGAR, RUTA_DROPIN_HIBERNAR, RUTA_DROPIN_SUSPENDER,
+    RUTA_SERVICIO_ARRANQUE, VERSION,
 };
 use crate::repository::repositorioAcpi::{construirCpioSsdt, SSDT_S3_AML};
 use crate::repository::repositorioArchivos::{cargarConfiguracion, esPlacaBc250, escribirAtomico};
@@ -18,6 +19,7 @@ use crate::service::servicioSuspension::detectarSwapHibernacion;
 
 const CONTENIDO_SERVICIO_ARRANQUE: &str = include_str!("../../systemd/bc250-native-sleep-boot.service");
 const CONTENIDO_DROPIN_SUSPENDER: &str = include_str!("../../systemd/systemd-suspend.conf");
+const CONTENIDO_DROPIN_HIBERNAR: &str = include_str!("../../systemd/systemd-hibernate.conf");
 const CONTENIDO_DROPIN_APAGAR: &str = include_str!("../../systemd/systemd-poweroff.conf");
 
 fn exigirRoot() -> Result<(), String> {
@@ -313,6 +315,7 @@ pub fn instalar(rutaOrigen: &Path) -> Result<String, String> {
 
     escribirAtomico(Path::new(RUTA_SERVICIO_ARRANQUE), CONTENIDO_SERVICIO_ARRANQUE.as_bytes())?;
     escribirAtomico(Path::new(RUTA_DROPIN_SUSPENDER), CONTENIDO_DROPIN_SUSPENDER.as_bytes())?;
+    escribirAtomico(Path::new(RUTA_DROPIN_HIBERNAR), CONTENIDO_DROPIN_HIBERNAR.as_bytes())?;
     let _ = ejecutarComando("systemctl", &["daemon-reload"]);
     let _ = ejecutarComando("systemctl", &["enable", "bc250-native-sleep-boot.service"]);
 
@@ -335,6 +338,7 @@ pub fn desinstalar() -> Result<Vec<String>, String> {
     for ruta in [
         RUTA_SERVICIO_ARRANQUE,
         RUTA_DROPIN_SUSPENDER,
+        RUTA_DROPIN_HIBERNAR,
         RUTA_DROPIN_APAGAR,
         RUTA_ACPI_CPIO,
         "/efi/bc250-s3.cpio",
