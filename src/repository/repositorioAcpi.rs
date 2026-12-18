@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use std::fs;
-use std::path::Path;
 
 pub const SSDT_S3_AML: &[u8] = include_bytes!("../../acpi/SSDT-S3.aml");
 pub const MIEMBRO_CPIO_SSDT: &str = "kernel/firmware/acpi/SSDT-S3.aml";
@@ -52,7 +51,7 @@ pub fn hibernacionAnunciada() -> bool {
 }
 
 pub fn tablaS3Cargada() -> bool {
-    Path::new("/sys/firmware/acpi/tables/SSDT1").exists() || s3Anunciado()
+    s3Anunciado()
 }
 
 #[cfg(test)]

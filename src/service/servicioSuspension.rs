@@ -1,24 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0-only
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::model::suspension::{
     ConfiguracionSuspension, EstadoParcheEfi, ModoSuspension, DIR_EJECUCION, DIR_ESTADO,
-    RUTA_DMI_PLACA,
+    RUTA_DMI_PLACA, RUTA_DROPIN_APAGAR,
 };
 use crate::repository::repositorioAcpi::{hibernacionAnunciada, s3Anunciado};
 use crate::repository::repositorioArchivos::{
     cargarConfiguracion, esPlacaBc250, escribirAtomico, leerLimpio, registrarLog,
 };
 use crate::repository::repositorioCpu::{
-    cambiarEstadoHilos, descubrirHilosExtra, parsearListaRangosCpu,
+    cambiarEstadoHilos, contarHilosPresentes, descubrirHilosExtra, parsearListaRangosCpu,
 };
 use crate::repository::repositorioEfivars::asegurarParcheDcBtc;
 use crate::repository::repositorioKmod::{
     cargarBc250Pm, cargarGfxcsbSiNecesario, descargarModulo, escribirParametroBc250Pm,
+    estaModuloCargado, recargarBc250Pm,
+};
+use crate::service::servicioPausa::{
+    controlarPantallaGamescope, despertarPausa, entrarPausa, pausaActiva,
 };
 
 const RUTA_RELOJ_ACTUAL: &str = "/sys/devices/system/clocksource/clocksource0/current_clocksource";
@@ -27,16 +32,78 @@ const RUTA_DESVINCULAR_RELOJ: &str = "/sys/devices/system/clocksource/clocksourc
 const RUTA_PM_ASYNC: &str = "/sys/power/pm_async";
 const RUTA_FW_PATH: &str = "/sys/module/firmware_class/parameters/path";
 const RUTA_ULTIMO_DESPERTAR: &str = "/run/bc250-native-sleep/ultimo-despertar";
+const RUTA_LOCK: &str = "/run/bc250-native-sleep/sleep.lock";
 const RUTA_CPUS_MUERTAS_S3: &str = "/var/lib/bc250-native-sleep/s3-dead-cpus";
 const ENFRIAMIENTO_S3_SEGS: u64 = 180;
 const PCI_GPU: &str = "0000:01:00.0";
 const PCI_AUDIO: &str = "0000:01:00.1";
+const MARCA_KMSG: &str = "bc250-native-sleep: mark for the kernel log";
+
+struct CerrojoSuspension;
+
+impl CerrojoSuspension {
+    fn adquirir() -> Result<Self, String> {
+        let _ = fs::create_dir_all(DIR_EJECUCION);
+        let ruta = Path::new(RUTA_LOCK);
+        if let Ok(raw) = fs::read_to_string(ruta) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                if pid != std::process::id() && Path::new(&format!("/proc/{pid}")).exists() {
+                    return Err(format!("Ya hay una suspension en curso (PID {pid})."));
+                }
+            }
+            let _ = fs::remove_file(ruta);
+        }
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(ruta)
+            .map_err(|_| "Ya hay una suspension en curso.".to_string())?;
+        let _ = writeln!(f, "{}", std::process::id());
+        Ok(Self)
+    }
+}
+
+impl Drop for CerrojoSuspension {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(RUTA_LOCK);
+    }
+}
+
+fn gpeS5Arg() -> &'static str {
+    if Path::new(RUTA_DROPIN_APAGAR).exists() {
+        "gpe_s5=1"
+    } else {
+        "gpe_s5=0"
+    }
+}
+
+fn gpeS5Val() -> &'static str {
+    if Path::new(RUTA_DROPIN_APAGAR).exists() {
+        "1"
+    } else {
+        "0"
+    }
+}
 
 pub fn ejecutarVerificacionArranque() -> Result<(), String> {
     if !esPlacaBc250(Path::new(RUTA_DMI_PLACA)) {
         return Ok(());
     }
     let _ = fs::create_dir_all(DIR_EJECUCION);
+
+    // Si no tenemos nvme.poll_queues=1 en este boot, no debemos usar s3-dead-cpus
+    // (apagar CPUs sin cola polled puede colgar el NVMe al despertar).
+    let nvmePoll = fs::read_to_string("/proc/cmdline")
+        .map(|s| s.split_whitespace().any(|t| t == "nvme.poll_queues=1"))
+        .unwrap_or(false);
+    if !nvmePoll && Path::new(RUTA_CPUS_MUERTAS_S3).exists() {
+        registrarLog("Aviso: s3-dead-cpus presente sin nvme.poll_queues=1; se omitira hasta tener poll_queues=1.");
+    }
+
+    if pausaActiva() {
+        let _ = despertarPausa();
+    }
+
     match asegurarParcheDcBtc() {
         Ok(EstadoParcheEfi::ParcheadoRequiereReinicio) => {
             registrarLog("Se restauro CPU DC BTC (690 mV) en BIOS tras corte de corriente; S3 funcionara desde el proximo reinicio.");
@@ -54,14 +121,16 @@ pub fn ejecutarVerificacionArranque() -> Result<(), String> {
         Err(err) => registrarLog(&format!("Aviso en verificacion efivars al arrancar: {err}")),
     }
 
-    if s3Anunciado() {
-        let mut args = vec!["fch=1", "gpe=11"];
-        if Path::new("/dev/watchdog").exists() {
-            args.push("rwdt=240");
-        }
-        if let Err(err) = cargarBc250Pm(&args) {
-            registrarLog(&format!("Aviso al precargar bc250_pm en arranque: {err}"));
-        }
+    // Cargar bc250_pm en arranque con rwdt=0 (el watchdog solo se arma durante S3)
+    // y gpe_s5 segun el modo de apagado elegido (evita encendidos espontaneos en S5 normal).
+    let gpeS5 = gpeS5Arg();
+    if let Err(err) = cargarBc250Pm(&["fch=1", "gpe=11", gpeS5, "rwdt=0"]) {
+        registrarLog(&format!("Aviso al precargar bc250_pm en arranque: {err}"));
+    } else {
+        let _ = escribirParametroBc250Pm("fch", "1");
+        let _ = escribirParametroBc250Pm("gpe", "11");
+        let _ = escribirParametroBc250Pm("gpe_s5", gpeS5Val());
+        let _ = escribirParametroBc250Pm("rwdt", "0");
     }
     Ok(())
 }
@@ -104,12 +173,93 @@ fn evitarHpetEnSuspension() -> Option<String> {
     if actual == "hpet" { Some(actual) } else { None }
 }
 
+fn leerModoMemSleepActual() -> String {
+    let raw = leerLimpio(Path::new("/sys/power/mem_sleep"));
+    for tok in raw.split_whitespace() {
+        if let Some(inner) = tok.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return inner.to_string();
+        }
+    }
+    String::new()
+}
+
+fn marcarLogKernel() {
+    if let Ok(mut kmsg) = OpenOptions::new().write(true).open("/dev/kmsg") {
+        let _ = writeln!(kmsg, "{MARCA_KMSG}");
+    }
+}
+
+fn verificarAnilloGpu() -> bool {
+    let Ok(out) = Command::new("dmesg").output() else {
+        return true;
+    };
+    let texto = String::from_utf8_lossy(&out.stdout);
+    let tramo = match texto.rfind(MARCA_KMSG) {
+        Some(pos) => &texto[pos..],
+        None => return true,
+    };
+    let fallo = tramo.lines().any(|l| {
+        l.contains("IB test failed")
+            || (l.contains("ring ") && l.contains("test failed"))
+    });
+    if fallo {
+        registrarLog("ERROR CRITICO: amdgpu no recupero el anillo GFX tras despertar (ring/IB test failed).");
+    }
+    !fallo
+}
+
+fn repararColasNvme() {
+    // Tras S3, el bloque blk-mq puede dejar colas NVMe inactivas aunque sus CPUs esten en linea.
+    // Solo tocamos CPUs que esten confirmados en /sys/devices/system/cpu/online y nunca en offline/s3-dead-cpus.
+    let enLinea = parsearListaRangosCpu(&leerLimpio(Path::new("/sys/devices/system/cpu/online")));
+    let fueraLinea = parsearListaRangosCpu(&leerLimpio(Path::new("/sys/devices/system/cpu/offline")));
+    let muertos = parsearListaRangosCpu(&leerLimpio(Path::new(RUTA_CPUS_MUERTAS_S3)));
+    let Ok(bloques) = fs::read_dir("/sys/block") else {
+        return;
+    };
+    for dev in bloques.flatten() {
+        let nombre = dev.file_name().to_string_lossy().to_string();
+        if !nombre.starts_with("nvme") {
+            continue;
+        }
+        let mqDir = dev.path().join("mq");
+        let Ok(colas) = fs::read_dir(&mqDir) else { continue };
+        for cola in colas.flatten() {
+            let lista = leerLimpio(&cola.path().join("cpu_list"));
+            for tok in lista.split(',') {
+                let cpuStr = tok.trim();
+                let Ok(cpu) = cpuStr.parse::<u32>() else { continue };
+                if cpu == 0
+                    || !enLinea.contains(&cpu)
+                    || fueraLinea.contains(&cpu)
+                    || muertos.contains(&cpu)
+                {
+                    continue;
+                }
+                let rutaOnline = format!("/sys/devices/system/cpu/cpu{cpu}/online");
+                if leerLimpio(Path::new(&rutaOnline)) == "1" {
+                    let _ = fs::write(&rutaOnline, "0");
+                    let _ = fs::write(&rutaOnline, "1");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn kickDisplayClock() {
+    if escribirParametroBc250Pm("kick", "1").is_ok() {
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
 fn programarAlarmaPrueba() {
     let archivoAlarma = Path::new(DIR_EJECUCION).join("alarm");
     if let Ok(texto) = fs::read_to_string(&archivoAlarma) {
         let _ = fs::remove_file(&archivoAlarma);
         if let Ok(segundos) = texto.trim().parse::<u64>() {
             if segundos > 0 {
+                let _ = fs::write("/sys/class/rtc/rtc0/wakealarm", "0");
                 let _ = Command::new("rtcwake")
                     .args(["-m", "no", "-s", &segundos.to_string()])
                     .status();
@@ -166,6 +316,24 @@ fn gestionarUnidades(unidades: &[String], accion: &str) -> Vec<String> {
     Vec::new()
 }
 
+fn desarmarWatchdog() -> Result<(), String> {
+    // 1. Apagar WDT_RUN directamente en el registro MMIO del southbridge via bc250_pm.
+    let _ = escribirParametroBc250Pm("rwdt", "0");
+    let _ = escribirParametroBc250Pm("wdt_stop", "1");
+
+    // 2. Enviar Magic Close 'V' a /dev/watchdog para sincronizar el estado de sp5100_tco.
+    if Path::new("/dev/watchdog").exists() {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open("/dev/watchdog")
+            .map_err(|e| format!("no se pudo abrir /dev/watchdog: {e}"))?;
+        f.write_all(b"V")
+            .map_err(|e| format!("no se pudo escribir Magic Close 'V' en /dev/watchdog: {e}"))?;
+        let _ = f.flush();
+    }
+    Ok(())
+}
+
 fn ejecutarSuspensionS3(config: &ConfiguracionSuspension) -> Result<(), String> {
     if !s3Anunciado() {
         return Err("S3 (deep) no esta disponible en /sys/power/mem_sleep; se aborta para evitar cuelgue.".to_string());
@@ -198,17 +366,19 @@ fn ejecutarSuspensionS3(config: &ConfiguracionSuspension) -> Result<(), String> 
 
     let inicioPrep = Instant::now();
     let cfg = config;
-    let mut args = vec!["fch=1", "gpe=11"];
     let tieneWatchdog = Path::new("/dev/watchdog").exists();
+    let gpeS5 = gpeS5Arg();
+    let mut args = vec!["fch=1", "gpe=11", gpeS5];
     if tieneWatchdog {
         args.push("rwdt=240");
+    } else {
+        args.push("rwdt=0");
     }
     cargarBc250Pm(&args)?;
     let _ = escribirParametroBc250Pm("fch", "1");
     let _ = escribirParametroBc250Pm("gpe", "11");
-    if tieneWatchdog {
-        let _ = escribirParametroBc250Pm("rwdt", "240");
-    }
+    let _ = escribirParametroBc250Pm("gpe_s5", gpeS5Val());
+    let _ = escribirParametroBc250Pm("rwdt", if tieneWatchdog { "240" } else { "0" });
 
     let mut requiereDesvincularGpu = std::env::var("BC250_FORCE_UNBIND")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -227,32 +397,18 @@ fn ejecutarSuspensionS3(config: &ConfiguracionSuspension) -> Result<(), String> 
         registrarLog("Modo force-unbind activo: deteniendo sesion grafica y desvinculando amdgpu para S3.");
     }
 
-    armarDespertarUsb();
-    let pmAsyncPrevio = leerLimpio(Path::new(RUTA_PM_ASYNC));
-    let _ = fs::write(RUTA_PM_ASYNC, "0");
-    let relojPrevio = evitarHpetEnSuspension();
-    let mut hilosExtra = descubrirHilosExtra(Path::new("/sys/devices/system/cpu"));
-    let cpusMuertas = parsearListaRangosCpu(&leerLimpio(Path::new(RUTA_CPUS_MUERTAS_S3)));
-    for cpu in cpusMuertas {
-        if !hilosExtra.contains(&cpu) {
-            hilosExtra.push(cpu);
+    // Solo detener unidades del sistema si se va a desvincular amdgpu (modo viejo KEEP=0).
+    let unidadesDetenidas = if requiereDesvincularGpu {
+        let det = gestionarUnidades(&cfg.unidadesDetener, "stop");
+        if !det.is_empty() {
+            registrarLog(&format!("Servicios detenidos antes de S3 (unbind): {:?}", det));
         }
-    }
-    hilosExtra.sort_unstable();
-    let hilosApagados = if !hilosExtra.is_empty() {
-        registrarLog(&format!("Desactivando hilos no compatibles con S3 antes de dormir: {:?}", hilosExtra));
-        cambiarEstadoHilos(&hilosExtra, false)
+        det
     } else {
         Vec::new()
     };
 
-    let unidadesDetenidas = gestionarUnidades(&cfg.unidadesDetener, "stop");
-    if !unidadesDetenidas.is_empty() {
-        registrarLog(&format!("Servicios detenidos antes de S3: {:?}", unidadesDetenidas));
-    }
-
-    let requiereDesvincularGpu_flag = requiereDesvincularGpu;
-    if requiereDesvincularGpu_flag {
+    if requiereDesvincularGpu {
         let fwDir = Path::new("/var/lib/bc250-native-sleep/fw/amdgpu");
         let _ = fs::create_dir_all(fwDir);
         let discSrc = Path::new("/sys/kernel/debug/dri/0000:01:00.0/amdgpu_discovery");
@@ -263,50 +419,104 @@ fn ejecutarSuspensionS3(config: &ConfiguracionSuspension) -> Result<(), String> 
             }
         }
         let _ = Command::new("systemctl").args(["stop", "display-manager.service"]).status();
-        let _ = fs::write("/sys/bus/pci/drivers/amdgpu/unbind", PCI_GPU);
         let _ = fs::write("/sys/bus/pci/drivers/snd_hda_intel/unbind", PCI_AUDIO);
+        let _ = fs::write("/sys/bus/pci/drivers/amdgpu/unbind", PCI_GPU);
     }
 
+    armarDespertarUsb();
+    let pmAsyncPrevio = leerLimpio(Path::new(RUTA_PM_ASYNC));
+    let _ = fs::write(RUTA_PM_ASYNC, "0");
+    let relojPrevio = evitarHpetEnSuspension();
+
+    // Desactivar hilos del 8-core unlock y los hilos aprendidos en s3-dead-cpus antes de S3
+    // (protegido por nvme.poll_queues=1) para evitar 40 s de timeout del kernel al despertar.
+    let nvmePoll = fs::read_to_string("/proc/cmdline")
+        .map(|s| s.split_whitespace().any(|t| t == "nvme.poll_queues=1"))
+        .unwrap_or(false);
+    let mut hilosParaApagar = if contarHilosPresentes(Path::new("/sys/devices/system/cpu")) > 12 {
+        descubrirHilosExtra(Path::new("/sys/devices/system/cpu"))
+    } else {
+        Vec::new()
+    };
+    if nvmePoll {
+        for cpu in parsearListaRangosCpu(&leerLimpio(Path::new(RUTA_CPUS_MUERTAS_S3))) {
+            if !hilosParaApagar.contains(&cpu) {
+                hilosParaApagar.push(cpu);
+            }
+        }
+    }
+    hilosParaApagar.sort_unstable();
+    let hilosApagados = if !hilosParaApagar.is_empty() {
+        registrarLog(&format!(
+            "Desactivando hilos no compatibles con S3 antes de dormir: {:?}",
+            hilosParaApagar
+        ));
+        cambiarEstadoHilos(&hilosParaApagar, false)
+    } else {
+        Vec::new()
+    };
+
     programarAlarmaPrueba();
+    marcarLogKernel();
+    let memSleepPrevio = leerModoMemSleepActual();
     let _ = fs::write("/sys/power/mem_sleep", "deep");
+    let _ = Command::new("sync").status();
     registrarLog(&format!(
-        "Entrando en suspension ACPI S3 (preparacion={} ms)...",
-        inicioPrep.elapsed().as_millis()
+        "Entrando en suspension ACPI S3 (preparacion={} ms, hilos={})...",
+        inicioPrep.elapsed().as_millis(),
+        leerLimpio(Path::new("/sys/devices/system/cpu/online"))
     ));
     let inicioS3 = Instant::now();
     let resultado = fs::write("/sys/power/state", "mem");
     let duracionS3Ms = inicioS3.elapsed().as_millis();
     let inicioRetorno = Instant::now();
-    // Si el kernel dejo hilos en /sys/devices/system/cpu/offline tras S3 (timeout de 10 s cada uno),
-    // los guardamos para desactivarlos antes del proximo S3 y evitar esa demora.
-    let offlineTrasS3 = leerLimpio(Path::new("/sys/devices/system/cpu/offline"));
-    if !offlineTrasS3.is_empty() {
-        let _ = fs::create_dir_all(DIR_ESTADO);
-        let _ = escribirAtomico(Path::new(RUTA_CPUS_MUERTAS_S3), format!("{offlineTrasS3}\n").as_bytes());
-        registrarLog(&format!("Hilos que no respondieron en S3 guardados ({offlineTrasS3}) para evitar futuros timeouts."));
+
+    if !pmAsyncPrevio.is_empty() {
+        let _ = fs::write(RUTA_PM_ASYNC, &pmAsyncPrevio);
     }
+    if !memSleepPrevio.is_empty() {
+        let _ = fs::write("/sys/power/mem_sleep", &memSleepPrevio);
+    }
+
+    if let Err(err) = desarmarWatchdog() {
+        registrarLog(&format!("ADVERTENCIA watchdog: {err}"));
+    } else if tieneWatchdog {
+        registrarLog("Watchdog de hardware desarmado (MMIO + Magic Close).");
+    }
+
+    if resultado.is_err() && !hilosApagados.is_empty() {
+        let _ = cambiarEstadoHilos(&hilosApagados, true);
+    } else if resultado.is_ok() {
+        // Si el kernel dejo hilos offline tras S3 (timeout de 10 s cada uno), guardarlos para
+        // desactivarlos antes de futuros S3 y mantener el despertar en ~6-12 s.
+        let offlineTrasS3 = leerLimpio(Path::new("/sys/devices/system/cpu/offline"));
+        if !offlineTrasS3.is_empty() {
+            let _ = fs::create_dir_all(DIR_ESTADO);
+            let _ = escribirAtomico(
+                Path::new(RUTA_CPUS_MUERTAS_S3),
+                format!("{offlineTrasS3}\n").as_bytes(),
+            );
+            registrarLog(&format!(
+                "Hilos que no respondieron en S3 guardados ({offlineTrasS3}) para despertar rapido."
+            ));
+        }
+    }
+
+    repararColasNvme();
+
     let ahoraSegs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let _ = escribirAtomico(Path::new(RUTA_ULTIMO_DESPERTAR), format!("{ahoraSegs}\n").as_bytes());
     registrarLog(&format!(
-        "Regreso exitoso desde ACPI S3 (tiempo en S3={} ms).",
-        duracionS3Ms
+        "Regreso desde ACPI S3 (ok={}, tiempo={} ms, hilos={}).",
+        resultado.is_ok(),
+        duracionS3Ms,
+        leerLimpio(Path::new("/sys/devices/system/cpu/online"))
     ));
 
-    if !pmAsyncPrevio.is_empty() {
-        let _ = fs::write(RUTA_PM_ASYNC, &pmAsyncPrevio);
-    }
-    if tieneWatchdog {
-        if let Err(err) = desarmarWatchdog() {
-            registrarLog(&format!("ADVERTENCIA watchdog: {err}"));
-        } else {
-            registrarLog("Watchdog de hardware (/dev/watchdog) desarmado con Magic Close.");
-        }
-    }
-    let _ = escribirParametroBc250Pm("kick", "1");
-    if requiereDesvincularGpu_flag {
+    if requiereDesvincularGpu {
         let fwPathPrevio = leerLimpio(Path::new(RUTA_FW_PATH));
         let discoveryPrevio = leerLimpio(Path::new("/sys/module/bc250_pm/parameters/discovery"));
         let _ = fs::write(RUTA_FW_PATH, "/var/lib/bc250-native-sleep/fw");
@@ -317,9 +527,15 @@ fn ejecutarSuspensionS3(config: &ConfiguracionSuspension) -> Result<(), String> 
         if !discoveryPrevio.is_empty() {
             let _ = escribirParametroBc250Pm("discovery", &discoveryPrevio);
         }
-        let _ = escribirParametroBc250Pm("kick", "1");
-        let _ = Command::new("systemctl").args(["start", "--no-block", "display-manager.service"]).status();
+        kickDisplayClock();
+        let _ = Command::new("systemctl")
+            .args(["start", "--no-block", "display-manager.service"])
+            .status();
+    } else {
+        kickDisplayClock();
+        let _ = verificarAnilloGpu();
     }
+
     let pendientes: Vec<String> = unidadesDetenidas
         .into_iter()
         .filter(|u| !cfg.unidadesReiniciar.contains(u))
@@ -330,33 +546,17 @@ fn ejecutarSuspensionS3(config: &ConfiguracionSuspension) -> Result<(), String> 
             .args(&pendientes)
             .status();
     }
-    if resultado.is_err() && !hilosApagados.is_empty() {
-        // Solo restaurar hilos si el kernel ni siquiera entro a S3; tras un S3 real el
-        // firmware no vuelve a encender los hilos desactivados y reintentarlo cuesta 10 s/CPU.
-        let _ = cambiarEstadoHilos(&hilosApagados, true);
-    }
     if let Some(previo) = relojPrevio {
         let _ = fs::write(RUTA_RELOJ_ACTUAL, previo);
     }
     let _ = gestionarUnidades(&cfg.unidadesReiniciar, "restart");
     descargarModulo("gfxcsb");
     registrarLog(&format!(
-        "Post-retorno completado en {} ms.",
+        "Post-retorno S3 completado en {} ms.",
         inicioRetorno.elapsed().as_millis()
     ));
 
     resultado.map_err(|e| format!("Fallo la suspension S3: {e}"))
-}
-
-fn desarmarWatchdog() -> Result<(), String> {
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/watchdog")
-        .map_err(|e| format!("no se pudo abrir /dev/watchdog: {e}"))?;
-    f.write_all(b"V")
-        .map_err(|e| format!("no se pudo escribir Magic Close 'V' en /dev/watchdog: {e}"))?;
-    let _ = f.flush();
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,8 +578,6 @@ pub fn limpiarDispositivoBtrfs(fuente: &str) -> String {
 }
 
 pub fn parsearOffsetFilefrag(salida: &str) -> Option<String> {
-    // filefrag -v: ext: logical_offset: physical_offset: length: ...
-    // ejemplo:  0:        0..    2047:   123456..  125503:   2048:
     for linea in salida.lines() {
         let limpia = linea.trim();
         if !limpia.starts_with("0:") {
@@ -409,6 +607,17 @@ fn obtenerMajMin(dispositivo: &str) -> Option<String> {
     }
     let val = String::from_utf8_lossy(&sal.stdout).trim().to_string();
     if val.is_empty() { None } else { Some(val) }
+}
+
+pub fn tieneSwapEnDisco() -> bool {
+    fs::read_to_string("/proc/swaps")
+        .map(|s| {
+            s.lines().skip(1).any(|linea| {
+                let ruta = linea.split_whitespace().next().unwrap_or("");
+                !ruta.is_empty() && !ruta.contains("zram")
+            })
+        })
+        .unwrap_or(false)
 }
 
 pub fn detectarSwapHibernacion() -> Option<InfoSwapHibernacion> {
@@ -511,19 +720,60 @@ fn ejecutarHibernacion(config: &ConfiguracionSuspension) -> Result<(), String> {
         "No se encontro un swap en disco valido (particion o swapfile con resume_offset) para hibernar.".to_string()
     })?;
 
-    let inicioPrep = Instant::now();
-    // En S4 bc250_pm debe cargarse SOLO con gpe=11 (sin fch=1 ni rwdt).
-    descargarModulo("bc250_pm");
-    cargarBc250Pm(&["gpe=11"])?;
+    let modoPrueba = std::env::var("BC250_HIBERNATE_TEST")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
 
+    let inicioPrep = Instant::now();
+    let _ = controlarPantallaGamescope(true);
+
+    // Detener servicios que hablan con SMU/GPU/ventiladores antes de congelar la imagen S4.
     let unidadesDetenidas = gestionarUnidades(&config.unidadesDetener, "stop");
+    if !unidadesDetenidas.is_empty() {
+        registrarLog(&format!("S4: servicios detenidos antes de hibernar: {:?}", unidadesDetenidas));
+    }
+
+    // Descargar modulos SMU out-of-tree (bc250_memory inyecta payload en RAM del SMU que se pierde en S4).
+    let mut modulosSmuDescargados = Vec::new();
+    for modulo in ["bc250_memory", "bc250_vrm"] {
+        if estaModuloCargado(modulo) {
+            descargarModulo(modulo);
+            if !estaModuloCargado(modulo) {
+                modulosSmuDescargados.push(modulo);
+            }
+        }
+    }
+    if !modulosSmuDescargados.is_empty() {
+        registrarLog(&format!(
+            "S4: modulos SMU descargados temporalmente: {:?}",
+            modulosSmuDescargados
+        ));
+    }
+
     armarDespertarUsb();
     let relojPrevio = evitarHpetEnSuspension();
+
+    // En S4 bc250_pm debe correr solo con gpe=11 (fch=0, rwdt=0) para no interferir con la imagen S4.
+    let _ = recargarBc250Pm(&["fch=0", "gpe=11", "gpe_s5=0", "rwdt=0"]);
 
     let _ = fs::write("/sys/power/resume_offset", &swap.offset);
     fs::write("/sys/power/resume", &swap.devMajMin)
         .map_err(|e| format!("El kernel rechazo /sys/power/resume={}: {e}", swap.devMajMin))?;
-    let _ = fs::write("/sys/power/disk", "platform");
+
+    let modoDisco = if modoPrueba {
+        "test_resume"
+    } else {
+        config.modoDiscoHibernacion.comoTexto()
+    };
+    let _ = fs::write("/sys/power/disk", modoDisco);
+
+    // Asegurar que systemd-sleep respete HibernateMode (platform o shutdown).
+    if !modoPrueba {
+        let _ = escribirAtomico(
+            Path::new("/etc/systemd/sleep.conf.d/90-bc250-native-sleep.conf"),
+            format!("[Sleep]\nHibernateMode={modoDisco}\n").as_bytes(),
+        );
+    }
 
     let imageSizePrevio = leerLimpio(Path::new("/sys/power/image_size"));
     if let Some(total) = memTotalBytes() {
@@ -534,34 +784,50 @@ fn ejecutarHibernacion(config: &ConfiguracionSuspension) -> Result<(), String> {
     let _ = fs::write("/proc/sys/vm/drop_caches", "3");
     let _ = Command::new("sync").status();
     programarAlarmaPrueba();
+    marcarLogKernel();
 
     registrarLog(&format!(
-        "Entrando en hibernacion S4 via {} (dev={} offset={}, preparacion={} ms)...",
+        "Entrando en hibernacion S4 (disk={modoDisco}) via {} (dev={} offset={}, preparacion={} ms)...",
         swap.rutaSwap,
         swap.devMajMin,
         swap.offset,
         inicioPrep.elapsed().as_millis()
     ));
+
     let inicioS4 = Instant::now();
-    let resultado = fs::write("/sys/power/state", "disk");
+    // En test_resume escribir directo a /sys/power/state; en S4 real usar systemd-sleep hibernate
+    // (salvo que no exista el binario) para que configure HibernateLocation en EFI.
+    let resultado: Result<(), String> = if modoPrueba || !Path::new("/usr/lib/systemd/systemd-sleep").is_file() {
+        fs::write("/sys/power/state", "disk").map_err(|e| e.to_string())
+    } else {
+        match Command::new("/usr/lib/systemd/systemd-sleep")
+            .arg("hibernate")
+            .status()
+        {
+            Ok(st) if st.success() => Ok(()),
+            Ok(st) => Err(format!("systemd-sleep hibernate devolvio {st}")),
+            Err(e) => Err(format!("no se pudo ejecutar systemd-sleep: {e}")),
+        }
+    };
     let duracionMs = inicioS4.elapsed().as_millis();
 
     if !imageSizePrevio.is_empty() {
         let _ = fs::write("/sys/power/image_size", &imageSizePrevio);
     }
 
-    // Restaurar bc250_pm completo (fch=1 gpe=11 rwdt=240) tras volver de S4.
-    descargarModulo("bc250_pm");
-    let mut args = vec!["fch=1", "gpe=11"];
-    if Path::new("/dev/watchdog").exists() {
-        args.push("rwdt=240");
+    // Restaurar bc250_pm en modo normal tras volver de S4 (rwdt=0).
+    let gpeS5 = gpeS5Arg();
+    let _ = recargarBc250Pm(&["fch=1", "gpe=11", gpeS5, "rwdt=0"]);
+
+    // Recargar modulos SMU descargados antes de S4.
+    for modulo in &modulosSmuDescargados {
+        let _ = Command::new("modprobe").arg(modulo).status();
     }
-    let _ = cargarBc250Pm(&args);
-    let _ = escribirParametroBc250Pm("kick", "1");
+
     if let Some(previo) = relojPrevio {
         let _ = fs::write(RUTA_RELOJ_ACTUAL, previo);
     }
-    let _ = gestionarUnidades(&config.unidadesReiniciar, "restart");
+
     let pendientes: Vec<String> = unidadesDetenidas
         .into_iter()
         .filter(|u| !config.unidadesReiniciar.contains(u))
@@ -573,19 +839,34 @@ fn ejecutarHibernacion(config: &ConfiguracionSuspension) -> Result<(), String> {
             .status();
     }
 
-    match resultado {
-        Ok(()) => {
-            registrarLog(&format!("Regreso exitoso desde hibernacion S4 (tiempo={} ms).", duracionMs));
-            Ok(())
-        }
-        Err(e) => Err(format!("Fallo la hibernacion S4: {e}")),
+    if resultado.is_err() {
+        let _ = controlarPantallaGamescope(false);
+        return Err(format!(
+            "Fallo la hibernacion S4: {}",
+            resultado.unwrap_err()
+        ));
     }
+
+    kickDisplayClock();
+    let _ = gestionarUnidades(&config.unidadesReiniciar, "restart");
+    let _ = verificarAnilloGpu();
+    let _ = controlarPantallaGamescope(false);
+    thread::sleep(Duration::from_secs(1));
+    kickDisplayClock();
+
+    registrarLog(&format!(
+        "Regreso exitoso desde hibernacion S4 (disk={modoDisco}, tiempo={} ms, hilos={}).",
+        duracionMs,
+        leerLimpio(Path::new("/sys/devices/system/cpu/online"))
+    ));
+    Ok(())
 }
 
 pub fn hibernarSistema() -> Result<(), String> {
     if !esPlacaBc250(Path::new(RUTA_DMI_PLACA)) {
         return Err("Esta placa no es una AMD BC-250.".to_string());
     }
+    let _lock = CerrojoSuspension::adquirir()?;
     let config = cargarConfiguracion();
     ejecutarHibernacion(&config)
 }
@@ -594,12 +875,16 @@ pub fn suspenderSistema() -> Result<(), String> {
     if !esPlacaBc250(Path::new(RUTA_DMI_PLACA)) {
         return Err("Esta placa no es una AMD BC-250.".to_string());
     }
+    let _lock = CerrojoSuspension::adquirir()?;
     let config = cargarConfiguracion();
     match config.modo {
+        ModoSuspension::Pausa => entrarPausa(&config),
         ModoSuspension::Hibernar => match ejecutarHibernacion(&config) {
             Ok(()) => Ok(()),
             Err(motivo) => {
-                registrarLog(&format!("Hibernacion no usada ({motivo}); usando S3 como respaldo."));
+                registrarLog(&format!(
+                    "Hibernacion no usada ({motivo}); usando S3 como respaldo."
+                ));
                 ejecutarSuspensionS3(&config)
             }
         },

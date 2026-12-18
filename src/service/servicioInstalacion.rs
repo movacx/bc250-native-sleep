@@ -7,13 +7,14 @@ use crate::model::plataforma::{
     FamiliaDistro, GestorArranque, HerramientaInitramfs, InfoPlataforma,
 };
 use crate::model::suspension::{
-    EstadoParcheEfi, ModoApagado, ModoSuspension, DIR_CONFIG, RUTA_ACPI_CPIO, RUTA_BINARIO,
-    RUTA_DMI_PLACA, RUTA_DROPIN_APAGAR, RUTA_DROPIN_HIBERNAR, RUTA_DROPIN_SUSPENDER,
+    EstadoParcheEfi, ModoApagado, ModoDiscoHibernacion, ModoSuspension, DIR_CONFIG, RUTA_ACPI_CPIO,
+    RUTA_BINARIO, RUTA_DMI_PLACA, RUTA_DROPIN_APAGAR, RUTA_DROPIN_HIBERNAR, RUTA_DROPIN_SUSPENDER,
     RUTA_SERVICIO_ARRANQUE, VERSION,
 };
 use crate::repository::repositorioAcpi::{construirCpioSsdt, SSDT_S3_AML};
 use crate::repository::repositorioArchivos::{cargarConfiguracion, esPlacaBc250, escribirAtomico};
 use crate::repository::repositorioEfivars::{asegurarParcheDcBtc, restaurarRespaldoDcBtc};
+use crate::repository::repositorioKmod::escribirParametroBc250Pm;
 use crate::repository::repositorioPlataforma::detectarPlataforma;
 use crate::service::servicioSuspension::detectarSwapHibernacion;
 
@@ -184,33 +185,25 @@ fn configurarInitramfsYAcpi(info: &InfoPlataforma) -> Result<(), String> {
 
     match info.initramfs {
         HerramientaInitramfs::Dracut => {
+            // En dracut acpi_override NO aparece en --list-modules: es una opcion nativa de dracut.conf.d.
+            escribirAtomico(&Path::new(DIR_CONFIG).join("acpi/SSDT-S3.aml"), SSDT_S3_AML)?;
+            escribirAtomico(
+                Path::new("/etc/dracut.conf.d/90-bc250-sleep.conf"),
+                b"# bc250-native-sleep: early ACPI S3 table\nearly_microcode=\"yes\"\nacpi_override=\"yes\"\nacpi_table_dir=\"/etc/bc250-native-sleep/acpi\"\n",
+            )?;
             let modulosDracut = Command::new("dracut")
                 .arg("--list-modules")
                 .output()
                 .ok()
                 .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
                 .unwrap_or_default();
-            let tieneModuloAcpi = modulosDracut.lines().any(|l| l.trim() == "acpi-override");
-            let tieneModuloResume = modulosDracut.lines().any(|l| l.trim() == "resume");
-            let mut regenerar = false;
-            if tieneModuloAcpi {
+            if modulosDracut.lines().any(|l| l.trim() == "resume") {
                 escribirAtomico(
-                    Path::new("/etc/dracut.conf.d/90-bc250-sleep.conf"),
-                    b"early_microcode=\"yes\"\nacpi_override=\"yes\"\nacpi_table_dir=\"/etc/bc250-native-sleep/acpi\"\n",
+                    Path::new("/etc/dracut.conf.d/90-bc250-sleep-resume.conf"),
+                    b"add_dracutmodules+=\" resume \"\n",
                 )?;
-                escribirAtomico(&Path::new(DIR_CONFIG).join("acpi/SSDT-S3.aml"), SSDT_S3_AML)?;
-                regenerar = true;
             }
-            if tieneModuloResume {
-                let confResume = Path::new("/etc/dracut.conf.d/90-bc250-sleep-resume.conf");
-                if !confResume.exists() {
-                    escribirAtomico(confResume, b"add_dracutmodules+=\" resume \"\n")?;
-                    regenerar = true;
-                }
-            }
-            if regenerar {
-                ejecutarComando("dracut", &["--force"])?;
-            }
+            ejecutarComando("dracut", &["--force", "--regenerate-all"])?;
         }
         HerramientaInitramfs::InitramfsTools => {
             let gancho = Path::new("/etc/initramfs-tools/hooks/bc250-s3");
@@ -254,7 +247,24 @@ fn configurarInitramfsYAcpi(info: &InfoPlataforma) -> Result<(), String> {
         HerramientaInitramfs::Desconocida => {}
     }
 
-    if info.gestorArranque == GestorArranque::SystemdBoot {
+    // En Fedora/RHEL/Nobara (grubby + BLS), persistir kargs en todas las entradas y en /etc/kernel/cmdline
+    // para que sobrevivan a futuras actualizaciones de kernel.
+    if Command::new("grubby").arg("--version").output().is_ok() {
+        let resumeArgs = resumeArgsParaKernel();
+        let mut kargs = "nvme.poll_queues=1".to_string();
+        if !resumeArgs.is_empty() {
+            kargs.push(' ');
+            kargs.push_str(&resumeArgs);
+        }
+        let _ = Command::new("grubby")
+            .args(["--update-kernel=ALL", &format!("--args={kargs}")])
+            .status();
+    }
+
+    // Si dracut ya embebe SSDT-S3 en el initramfs, evitar inyectar tambien bc250-s3.cpio en BLS (duplicado).
+    if info.gestorArranque == GestorArranque::SystemdBoot
+        && info.initramfs != HerramientaInitramfs::Dracut
+    {
         for (raizEsp, dirEntradas) in [
             ("/boot", "/boot/loader/entries"),
             ("/efi", "/efi/loader/entries"),
@@ -348,6 +358,7 @@ pub fn desinstalar() -> Result<Vec<String>, String> {
     }
     let _ = fs::remove_file("/etc/dracut.conf.d/90-bc250-sleep.conf");
     let _ = fs::remove_file("/etc/dracut.conf.d/90-bc250-sleep-resume.conf");
+    let _ = fs::remove_file("/etc/systemd/sleep.conf.d/90-bc250-native-sleep.conf");
     let _ = fs::remove_file("/etc/initramfs-tools/hooks/bc250-s3");
     let _ = fs::remove_file("/etc/default/grub.d/90-bc250-sleep.cfg");
     let _ = Command::new("systemctl").args(["daemon-reload"]).status();
@@ -368,11 +379,33 @@ pub fn gestionarModo(arg: Option<&str>) -> Result<ModoSuspension, String> {
         None => Ok(cargarConfiguracion().modo),
         Some(raw) => {
             exigirRoot()?;
-            let modo = ModoSuspension::analizar(raw)
-                .ok_or_else(|| format!("Modo no soportado '{raw}'. Use 's3' o 'hibernate'."))?;
+            let modo = ModoSuspension::analizar(raw).ok_or_else(|| {
+                format!("Modo no soportado '{raw}'. Use 's3', 'hibernate' o 'pause'.")
+            })?;
             escribirAtomico(
                 &Path::new(DIR_CONFIG).join("mode"),
                 format!("{}\n", modo.comoTexto()).as_bytes(),
+            )?;
+            Ok(modo)
+        }
+    }
+}
+
+pub fn gestionarModoDiscoHibernacion(arg: Option<&str>) -> Result<ModoDiscoHibernacion, String> {
+    match arg {
+        None => Ok(cargarConfiguracion().modoDiscoHibernacion),
+        Some(raw) => {
+            exigirRoot()?;
+            let modo = ModoDiscoHibernacion::analizar(raw).ok_or_else(|| {
+                format!("Modo de disco S4 no soportado '{raw}'. Use 'platform' o 'shutdown'.")
+            })?;
+            escribirAtomico(
+                &Path::new(DIR_CONFIG).join("hibernate-mode"),
+                format!("{}\n", modo.comoTexto()).as_bytes(),
+            )?;
+            escribirAtomico(
+                Path::new("/etc/systemd/sleep.conf.d/90-bc250-native-sleep.conf"),
+                format!("[Sleep]\nHibernateMode={}\n", modo.comoTexto()).as_bytes(),
             )?;
             Ok(modo)
         }
@@ -394,9 +427,11 @@ pub fn gestionarApagado(arg: Option<&str>) -> Result<ModoApagado, String> {
             match modo {
                 ModoApagado::DespertarUsb => {
                     escribirAtomico(Path::new(RUTA_DROPIN_APAGAR), CONTENIDO_DROPIN_APAGAR.as_bytes())?;
+                    let _ = escribirParametroBc250Pm("gpe_s5", "1");
                 }
                 ModoApagado::Normal => {
                     let _ = fs::remove_file(RUTA_DROPIN_APAGAR);
+                    let _ = escribirParametroBc250Pm("gpe_s5", "0");
                 }
             }
             let _ = Command::new("systemctl").args(["daemon-reload"]).status();

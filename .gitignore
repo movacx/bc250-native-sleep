@@ -6,3 +6,7 @@
 *.order
 *.symvers
 .tmp_versions/
+
+__pycache__/
+*.pyc
+decky-plugin/node_modules/

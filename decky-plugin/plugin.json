@@ -1,0 +1,11 @@
+{
+  "name": "BC-250 Native Sleep",
+  "author": "movacx",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["bc250", "sleep", "hibernate", "power"],
+    "description": "Native ACPI S3 sleep, S4 hibernation (8-core safe), Quick Pause, and USB gamepad wake for the AMD BC-250.",
+    "image": ""
+  }
+}

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::repository::repositorioArchivos::registrarLog;
-use crate::repository::repositorioKmod::cargarBc250Pm;
+use crate::repository::repositorioKmod::{cargarBc250Pm, escribirParametroBc250Pm};
 use crate::service::servicioSuspension::armarDespertarUsb;
 
 fn buscarParticionSwap() -> Option<String> {
@@ -33,10 +33,13 @@ fn obtenerMayorMenor(dispositivo: &str) -> Option<String> {
 }
 
 pub fn apagarConDespertarUsb() {
-    if let Err(err) = cargarBc250Pm(&["gpe=11"]) {
+    if let Err(err) = cargarBc250Pm(&["gpe=11", "gpe_s5=1", "rwdt=0"]) {
         registrarLog(&format!("apagado: bc250_pm no disponible ({err}); apagado normal."));
         return;
     }
+    let _ = escribirParametroBc250Pm("gpe", "11");
+    let _ = escribirParametroBc250Pm("gpe_s5", "1");
+    let _ = escribirParametroBc250Pm("rwdt", "0");
     armarDespertarUsb();
 
     let mut dispositivoZram: Option<String> = None;

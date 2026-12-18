@@ -17,6 +17,7 @@ pub const RUTA_DMI_BIOS: &str = "/sys/class/dmi/id/bios_version";
 pub enum ModoSuspension {
     S3,
     Hibernar,
+    Pausa,
 }
 
 impl ModoSuspension {
@@ -24,13 +25,38 @@ impl ModoSuspension {
         match self {
             ModoSuspension::S3 => "s3",
             ModoSuspension::Hibernar => "hibernate",
+            ModoSuspension::Pausa => "pause",
         }
     }
 
     pub fn analizar(texto: &str) -> Option<Self> {
         match texto.trim().to_ascii_lowercase().as_str() {
             "s3" | "deep" => Some(ModoSuspension::S3),
-            "hibernate" | "hibernar" | "disk" => Some(ModoSuspension::Hibernar),
+            "hibernate" | "hibernar" | "disk" | "s4" => Some(ModoSuspension::Hibernar),
+            "pause" | "pausa" | "fake" | "fake-sleep" => Some(ModoSuspension::Pausa),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModoDiscoHibernacion {
+    Platform,
+    Shutdown,
+}
+
+impl ModoDiscoHibernacion {
+    pub fn comoTexto(self) -> &'static str {
+        match self {
+            ModoDiscoHibernacion::Platform => "platform",
+            ModoDiscoHibernacion::Shutdown => "shutdown",
+        }
+    }
+
+    pub fn analizar(texto: &str) -> Option<Self> {
+        match texto.trim().to_ascii_lowercase().as_str() {
+            "platform" | "acpi" => Some(ModoDiscoHibernacion::Platform),
+            "shutdown" | "poweroff" => Some(ModoDiscoHibernacion::Shutdown),
             _ => None,
         }
     }
@@ -62,14 +88,20 @@ impl ModoApagado {
 #[derive(Debug, Clone)]
 pub struct ConfiguracionSuspension {
     pub modo: ModoSuspension,
+    pub modoDiscoHibernacion: ModoDiscoHibernacion,
     pub unidadesDetener: Vec<String>,
     pub unidadesReiniciar: Vec<String>,
+    pub pausaCongelarJuego: bool,
+    pub pausaMutearAudio: bool,
+    pub pausaSilenciarVentiladores: bool,
+    pub pausaFanPwm: u8,
 }
 
 impl Default for ConfiguracionSuspension {
     fn default() -> Self {
         Self {
             modo: ModoSuspension::S3,
+            modoDiscoHibernacion: ModoDiscoHibernacion::Platform,
             unidadesDetener: vec![
                 "cyan-skillfish-governor-smu.service".to_string(),
                 "bc250-cu-live-manager.service".to_string(),
@@ -78,6 +110,10 @@ impl Default for ConfiguracionSuspension {
                 "coolercontrold.service".to_string(),
             ],
             unidadesReiniciar: vec!["bc250-cu-live-manager.service".to_string()],
+            pausaCongelarJuego: true,
+            pausaMutearAudio: true,
+            pausaSilenciarVentiladores: true,
+            pausaFanPwm: 0,
         }
     }
 }
@@ -109,10 +145,19 @@ pub struct EstadoSuspension {
     pub instalado: bool,
     pub modo: ModoSuspension,
     pub modoApagado: ModoApagado,
+    pub modoDiscoHibernacion: ModoDiscoHibernacion,
     pub s3Listo: bool,
     pub tablaS3Cargada: bool,
     pub hibernacionLista: bool,
+    pub swapHibernacionDisponible: bool,
+    pub resumeConfigurado: bool,
+    pub nvmePollQueues: bool,
+    pub pausaActiva: bool,
     pub moduloPmCargado: bool,
     pub requiereReinicio: bool,
+    pub desbloqueado8Nucleos: bool,
+    pub hilosPresentes: usize,
+    pub hilosEnLinea: String,
     pub cantidadHilosExtra: usize,
+    pub problemas: Vec<String>,
 }

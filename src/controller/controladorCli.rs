@@ -2,8 +2,9 @@
 use std::env;
 use std::path::PathBuf;
 
+use crate::repository::repositorioArchivos::cargarConfiguracion;
 use crate::service::{
-    servicioApagado, servicioEstado, servicioInstalacion, servicioSuspension,
+    servicioApagado, servicioEstado, servicioInstalacion, servicioPausa, servicioSuspension,
 };
 use crate::view::vistaEstado::{renderizarAyuda, renderizarEstadoJson, renderizarEstadoTexto};
 
@@ -16,6 +17,11 @@ pub fn despachar(argumentos: &[String]) -> Result<i32, String> {
     match comando {
         "sleep" => servicioSuspension::suspenderSistema().map(|()| 0),
         "hibernate" => servicioSuspension::hibernarSistema().map(|()| 0),
+        "pause" => {
+            let cfg = cargarConfiguracion();
+            servicioPausa::entrarPausa(&cfg).map(|()| 0)
+        }
+        "wake" => servicioPausa::despertarPausa().map(|()| 0),
         "boot" => servicioSuspension::ejecutarVerificacionArranque().map(|()| 0),
         "poweroff" => {
             servicioApagado::apagarConDespertarUsb();
@@ -32,6 +38,13 @@ pub fn despachar(argumentos: &[String]) -> Result<i32, String> {
         }
         "mode" => {
             let modo = servicioInstalacion::gestionarModo(argumentos.get(1).map(String::as_str))?;
+            println!("{}", modo.comoTexto());
+            Ok(0)
+        }
+        "hibernate-mode" => {
+            let modo = servicioInstalacion::gestionarModoDiscoHibernacion(
+                argumentos.get(1).map(String::as_str),
+            )?;
             println!("{}", modo.comoTexto());
             Ok(0)
         }

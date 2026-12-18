@@ -39,6 +39,11 @@ pub fn cargarBc250Pm(argumentos: &[&str]) -> Result<(), String> {
     Err("no se pudo cargar el modulo bc250_pm (ni por modprobe DKMS ni por insmod)".to_string())
 }
 
+pub fn recargarBc250Pm(argumentos: &[&str]) -> Result<(), String> {
+    descargarModulo("bc250_pm");
+    cargarBc250Pm(argumentos)
+}
+
 pub fn descargarModulo(nombre: &str) {
     if estaModuloCargado(nombre) {
         let _ = Command::new("rmmod").arg(nombre).status();
@@ -192,27 +197,38 @@ pub fn cargarGfxcsbSiNecesario() -> Result<bool, String> {
         ModoGfxcsb::SiempreLimpiaEstado => Ok(false),
         ModoGfxcsb::NoDisponible => Err("desplazamiento gfxcsb no disponible para este kernel".to_string()),
         ModoGfxcsb::Desplazamiento(desp) => {
-            let arg = format!("offset={desp}");
-            if Command::new("modprobe")
-                .args(["gfxcsb", &arg])
+            let argOff = format!("off={desp}");
+            let cargado = Command::new("modprobe")
+                .args(["gfxcsb", &argOff, "clear=0"])
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false)
-            {
-                return Ok(true);
+                || {
+                    let ko = Path::new(DIR_CONFIG).join("modules/gfxcsb.ko");
+                    ko.exists()
+                        && Command::new("insmod")
+                            .arg(&ko)
+                            .args([&argOff, "clear=0"])
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false)
+                };
+            if !cargado {
+                return Err("no se pudo cargar el modulo gfxcsb".to_string());
             }
-            let ko = Path::new(DIR_CONFIG).join("modules/gfxcsb.ko");
-            if ko.exists()
-                && Command::new("insmod")
-                    .arg(&ko)
-                    .arg(&arg)
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false)
-            {
-                return Ok(true);
+            // Validar que el desplazamiento realmente apunta a una bandera booleana (0 o 1)
+            let flag = fs::read_to_string("/sys/module/gfxcsb/parameters/flag")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if flag == "0" || flag == "1" {
+                let _ = fs::write("/sys/module/gfxcsb/parameters/clear", "1");
+                Ok(true)
+            } else {
+                descargarModulo("gfxcsb");
+                Err(format!(
+                    "gfxcsb leyo un valor invalido en flag ('{flag}'); modulo descargado por seguridad"
+                ))
             }
-            Err("no se pudo cargar el modulo gfxcsb".to_string())
         }
     }
 }

@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::suspension::{
-    ConfiguracionSuspension, ModoSuspension, DIR_CONFIG, DIR_ESTADO, NOMBRE_PLACA,
+    ConfiguracionSuspension, ModoDiscoHibernacion, ModoSuspension, DIR_CONFIG, DIR_ESTADO,
+    NOMBRE_PLACA,
 };
 
 pub fn leerLimpio(ruta: &Path) -> String {
@@ -74,6 +75,16 @@ pub fn cargarConfiguracion() -> ConfiguracionSuspension {
             config.modo = m;
         }
     }
+    if let Ok(diskEnv) = std::env::var("BC250_HIBERNATE_DISK_MODE") {
+        if let Some(dm) = ModoDiscoHibernacion::analizar(&diskEnv) {
+            config.modoDiscoHibernacion = dm;
+        }
+    } else {
+        let archivoDisco = Path::new(DIR_CONFIG).join("hibernate-mode");
+        if let Some(dm) = ModoDiscoHibernacion::analizar(&leerLimpio(&archivoDisco)) {
+            config.modoDiscoHibernacion = dm;
+        }
+    }
     let archivoConfig = Path::new(DIR_CONFIG).join("config");
     if let Ok(texto) = fs::read_to_string(archivoConfig) {
         for linea in texto.lines() {
@@ -89,6 +100,25 @@ pub fn cargarConfiguracion() -> ConfiguracionSuspension {
                     }
                     "BC250_RESTART_UNITS" => {
                         config.unidadesReiniciar = limpio.split_whitespace().map(str::to_string).collect();
+                    }
+                    "BC250_HIBERNATE_DISK_MODE" => {
+                        if let Some(dm) = ModoDiscoHibernacion::analizar(limpio) {
+                            config.modoDiscoHibernacion = dm;
+                        }
+                    }
+                    "BC250_PAUSE_FREEZE_GAME" => {
+                        config.pausaCongelarJuego = matches!(limpio, "1" | "true" | "yes" | "on");
+                    }
+                    "BC250_PAUSE_MUTE_AUDIO" => {
+                        config.pausaMutearAudio = matches!(limpio, "1" | "true" | "yes" | "on");
+                    }
+                    "BC250_PAUSE_QUIET_FANS" => {
+                        config.pausaSilenciarVentiladores = matches!(limpio, "1" | "true" | "yes" | "on");
+                    }
+                    "BC250_PAUSE_FAN_PWM" => {
+                        if let Ok(pwm) = limpio.parse::<u8>() {
+                            config.pausaFanPwm = pwm.min(128);
+                        }
                     }
                     _ => {}
                 }
