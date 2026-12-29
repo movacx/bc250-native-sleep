@@ -38,13 +38,16 @@
 #include <linux/syscore_ops.h>
 
 static bool fch;
-module_param(fch, bool, 0444);
+module_param(fch, bool, 0644);
 MODULE_PARM_DESC(fch, "put the southbridge back as it was before the sleep");
 static int gpe = -1;
-module_param(gpe, int, 0444);
+module_param(gpe, int, 0644);
 MODULE_PARM_DESC(gpe, "general purpose event to enable as a wake source (11 for USB on the BC-250)");
+static bool gpe_s5;
+module_param(gpe_s5, bool, 0644);
+MODULE_PARM_DESC(gpe_s5, "also enable the wake GPE on ordinary power-off (S5); off by default to prevent spurious wakeups");
 static unsigned int rwdt;
-module_param(rwdt, uint, 0444);
+module_param(rwdt, uint, 0644);
 MODULE_PARM_DESC(rwdt, "seconds of the southbridge watchdog started on the way back from S3 (0: none)");
 
 /* The southbridge's power-management registers, behind an index and a data port. */
@@ -186,13 +189,30 @@ static const struct kernel_param_ops discovery_ops = { .set = discovery_set, .ge
 module_param_cb(discovery, &discovery_ops, NULL, 0600);
 MODULE_PARM_DESC(discovery, "set amdgpu's option \"discovery\" before its driver is bound again");
 
+static int wdt_stop_set(const char *val, const struct kernel_param *kp)
+{
+	if (!wdt_regs)
+		return -ENODEV;
+	writel(readl(wdt_regs) & ~WDT_RUN, wdt_regs);
+	wdt_seen = readl(wdt_regs);
+	pr_info("bc250_pm: southbridge watchdog stopped directly, control 0x%x\n", wdt_seen);
+	return 0;
+}
+
+static const struct kernel_param_ops wdt_stop_ops = { .set = wdt_stop_set };
+module_param_cb(wdt_stop, &wdt_stop_ops, NULL, 0200);
+MODULE_PARM_DESC(wdt_stop, "write anything to clear WDT_RUN directly in the southbridge watchdog MMIO");
+
 /* Called by the kernel right before its PM1 write, with interrupts off and the caches flushed. */
 static int bc250_pm_prepare_sleep(u8 state, u32 pm1a, u32 pm1b)
 {
+	bool want_gpe;
+
 	if (state < ACPI_STATE_S3)
 		return 0;
-	/* The wake event counts for S3, S4 and S5 alike. */
-	if (gpe >= 0 && gpe < 32 && gpe0_port) {
+	/* Only arm the wake GPE on S5 when explicitly requested (shutdown wake mode). */
+	want_gpe = (state == ACPI_STATE_S3 || state == ACPI_STATE_S4 || (state == ACPI_STATE_S5 && gpe_s5));
+	if (want_gpe && gpe >= 0 && gpe < 32 && gpe0_port) {
 		gpe_en_before = inl(gpe0_port + 4);
 		outl(BIT(gpe), gpe0_port);
 		outl(gpe_en_before | BIT(gpe), gpe0_port + 4);
@@ -305,14 +325,13 @@ static int __init bc250_pm_init(void)
 	set_prepare_sleep = (void *)lookup("acpi_os_set_prepare_sleep");
 	if (!set_prepare_sleep)
 		return -ENOENT;
-	if (rwdt)
-		wdt_regs = ioremap(WDT_REGS, 8);
-	if (fch)
-		smi_b0 = ioremap(FCH_SMI_B0, 1);
+	wdt_regs = ioremap(WDT_REGS, 8);
+	smi_b0 = ioremap(FCH_SMI_B0, 1);
 	register_syscore(&bc250_pm_syscore);
 	register_pm_notifier(&bc250_pm_nb);
 	set_prepare_sleep(bc250_pm_prepare_sleep);
-	pr_info("bc250_pm: loaded: fch=%d gpe=%d rwdt=%u; gpe0 port 0x%lx\n", fch, gpe, rwdt, gpe0_port);
+	pr_info("bc250_pm: loaded: fch=%d gpe=%d gpe_s5=%d rwdt=%u; gpe0 port 0x%lx\n",
+		fch, gpe, gpe_s5, rwdt, gpe0_port);
 	return 0;
 }
 

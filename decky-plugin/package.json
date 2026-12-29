@@ -1,0 +1,19 @@
+{
+  "name": "bc250-native-sleep-decky",
+  "version": "0.2.0",
+  "license": "GPL-2.0-only",
+  "scripts": {
+    "build": "rollup -c"
+  },
+  "dependencies": {
+    "@decky/api": "^1.0.0",
+    "@decky/ui": "^4.0.0",
+    "react-icons": "^5.0.0"
+  },
+  "devDependencies": {
+    "@decky/rollup": "^1.0.0",
+    "@types/react": "^18.2.0",
+    "rollup": "^4.0.0",
+    "typescript": "^5.4.0"
+  }
+}

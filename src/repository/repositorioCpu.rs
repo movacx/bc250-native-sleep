@@ -45,6 +45,29 @@ pub fn descubrirHilosExtra(raizCpu: &Path) -> Vec<u32> {
         .collect()
 }
 
+pub fn contarHilosPresentes(raizCpu: &Path) -> usize {
+    if let Ok(raw) = fs::read_to_string(raizCpu.join("present")) {
+        let lista = parsearListaRangosCpu(&raw);
+        if !lista.is_empty() {
+            return lista.len();
+        }
+    }
+    fs::read_dir(raizCpu)
+        .ok()
+        .map(|it| {
+            it.flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .strip_prefix("cpu")
+                        .map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                        .unwrap_or(false)
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 pub fn parsearListaRangosCpu(raw: &str) -> Vec<u32> {
     let mut resultado = Vec::new();
     for parte in raw.trim().split(',') {
