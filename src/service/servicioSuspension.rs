@@ -121,6 +121,12 @@ pub fn ejecutarVerificacionArranque() -> Result<(), String> {
         Err(err) => registrarLog(&format!("Aviso en verificacion efivars al arrancar: {err}")),
     }
 
+    // En sistemas Ostree (Bazzite), asegurar que cualquier nueva entrada BLS generada
+    // por rpm-ostree upgrade/kargs conserve `initrd /bc250-s3.cpio` para el próximo arranque.
+    if Path::new("/run/ostree-booted").exists() {
+        let _ = crate::service::servicioInstalacion::asegurarEntradasBlsOstree();
+    }
+
     // Cargar bc250_pm en arranque con rwdt=0 (el watchdog solo se arma durante S3)
     // y gpe_s5 segun el modo de apagado elegido (evita encendidos espontaneos en S5 normal).
     let gpeS5 = gpeS5Arg();

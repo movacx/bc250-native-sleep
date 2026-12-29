@@ -48,21 +48,21 @@ pub fn recolectarEstado() -> EstadoSuspension {
         problemas.push("S3 (deep) no disponible en este arranque (falta SSDT-S3 en initramfs; ejecute install y reinicie).".to_string());
     }
     if requiereReinicio {
-        problemas.push("CPU DC BTC (690 mV) se parcheo en este arranque; reinicie una vez para activar S3.".to_string());
+        problemas.push("CPU DC BTC (690 mV) se parcheó en este arranque; reinicie una vez para activar S3.".to_string());
     }
     if !bios.is_empty() && !biosSoportaParcheDcBtc(&bios) {
-        problemas.push(format!("BIOS {bios} no es P3.xx; el parche automatico CPU DC BTC solo cubre P3.xx."));
+        problemas.push(format!("BIOS {bios} no es P3.xx; el parche automático CPU DC BTC solo cubre P3.xx."));
     }
     if !moduloPm {
-        problemas.push("Modulo kernel bc250_pm no esta cargado.".to_string());
+        problemas.push("Módulo kernel bc250_pm no está cargado.".to_string());
     }
     if desbloqueado8 && !nvmePollQueues {
         problemas.push("8-core unlock detectado sin nvme.poll_queues=1 en el kernel.".to_string());
     }
     if !swapHib {
-        problemas.push("Sin particion o swapfile en disco para hibernacion S4.".to_string());
+        problemas.push("Sin partición o swapfile en disco para hibernación S4.".to_string());
     } else if !resumeConfigurado {
-        problemas.push("Falta resume= en /proc/cmdline (hibernacion S4 depende de EFI HibernateLocation).".to_string());
+        problemas.push("Falta resume= en /proc/cmdline (hibernación S4 depende de EFI HibernateLocation).".to_string());
     }
 
     EstadoSuspension {

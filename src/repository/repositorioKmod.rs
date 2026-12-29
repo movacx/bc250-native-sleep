@@ -3,13 +3,96 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::model::suspension::{ModoGfxcsb, DIR_CONFIG, DIR_EJECUCION};
+use crate::model::suspension::{ModoGfxcsb, DIR_CONFIG, DIR_EJECUCION, DIR_ESTADO};
 
 pub fn estaModuloCargado(nombre: &str) -> bool {
     let prefijo = format!("{nombre} ");
     fs::read_to_string("/proc/modules")
         .map(|s| s.lines().any(|l| l.starts_with(&prefijo)))
         .unwrap_or(false)
+}
+
+fn candidatosModuloLocal(nombreArchivo: &str) -> Vec<PathBuf> {
+    let mut rutas = Vec::new();
+    if let Ok(kver) = fs::read_to_string("/proc/sys/kernel/osrelease") {
+        let kver = kver.trim();
+        if !kver.is_empty() {
+            rutas.push(Path::new(DIR_ESTADO).join("modules").join(kver).join(nombreArchivo));
+        }
+    }
+    rutas.push(Path::new(DIR_CONFIG).join("modules").join(nombreArchivo));
+    rutas
+}
+
+pub fn compilarModulosLocalesParaKernelActual() -> Result<(), String> {
+    let kver = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if kver.is_empty() {
+        return Err("no se pudo determinar la versión del kernel en ejecución".to_string());
+    }
+    let dirSrcRaiz = Path::new(DIR_ESTADO).join("kmod-src");
+    if !dirSrcRaiz.is_dir() {
+        return Ok(());
+    }
+    let kbuild = [
+        PathBuf::from(format!("/usr/lib/modules/{kver}/build")),
+        PathBuf::from(format!("/lib/modules/{kver}/build")),
+    ]
+    .into_iter()
+    .find(|p| p.join("Makefile").is_file());
+    let Some(kbuildDir) = kbuild else {
+        return Err(format!("faltan cabeceras del kernel para {kver}"));
+    };
+    let usarClang = fs::read_to_string(kbuildDir.join(".config"))
+        .map(|c| c.lines().any(|l| l.trim() == "CONFIG_CC_IS_CLANG=y"))
+        .unwrap_or(false);
+
+    let dirDestino = Path::new(DIR_ESTADO).join("modules").join(&kver);
+    fs::create_dir_all(&dirDestino)
+        .map_err(|e| format!("no se pudo crear {}: {e}", dirDestino.display()))?;
+
+    for (subdir, koNombre) in [("bc250_pm", "bc250_pm.ko"), ("gfxcsb", "gfxcsb.ko")] {
+        let destinoKo = dirDestino.join(koNombre);
+        if destinoKo.is_file() {
+            continue;
+        }
+        let origen = dirSrcRaiz.join(subdir);
+        if !origen.is_dir() {
+            continue;
+        }
+        let tmp = std::env::temp_dir().join(format!("bc250-ns-{subdir}-{kver}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        if let Ok(entradas) = fs::read_dir(&origen) {
+            for ent in entradas.flatten() {
+                let p = ent.path();
+                if p.is_file() {
+                    if let Some(n) = p.file_name() {
+                        let _ = fs::copy(&p, tmp.join(n));
+                    }
+                }
+            }
+        }
+        let mut cmd = Command::new("make");
+        cmd.arg("-C")
+            .arg(&kbuildDir)
+            .arg(format!("M={}", tmp.display()));
+        if usarClang {
+            cmd.arg("LLVM=1");
+        }
+        cmd.arg("modules");
+        let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+        let compilado = tmp.join(koNombre);
+        if ok && compilado.is_file() {
+            let _ = fs::copy(&compilado, &destinoKo);
+            let _ = Command::new("chcon")
+                .args(["-t", "modules_object_t", &destinoKo.to_string_lossy()])
+                .status();
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    Ok(())
 }
 
 pub fn cargarBc250Pm(argumentos: &[&str]) -> Result<(), String> {
@@ -25,16 +108,18 @@ pub fn cargarBc250Pm(argumentos: &[&str]) -> Result<(), String> {
     {
         return Ok(());
     }
-    let ko = Path::new(DIR_CONFIG).join("modules/bc250_pm.ko");
-    if ko.exists()
-        && Command::new("insmod")
-            .arg(&ko)
-            .args(argumentos)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    {
-        return Ok(());
+    let _ = compilarModulosLocalesParaKernelActual();
+    for ko in candidatosModuloLocal("bc250_pm.ko") {
+        if ko.exists()
+            && Command::new("insmod")
+                .arg(&ko)
+                .args(argumentos)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        {
+            return Ok(());
+        }
     }
     Err("no se pudo cargar el modulo bc250_pm (ni por modprobe DKMS ni por insmod)".to_string())
 }
@@ -204,14 +289,16 @@ pub fn cargarGfxcsbSiNecesario() -> Result<bool, String> {
                 .map(|s| s.success())
                 .unwrap_or(false)
                 || {
-                    let ko = Path::new(DIR_CONFIG).join("modules/gfxcsb.ko");
-                    ko.exists()
-                        && Command::new("insmod")
-                            .arg(&ko)
-                            .args([&argOff, "clear=0"])
-                            .status()
-                            .map(|s| s.success())
-                            .unwrap_or(false)
+                    let _ = compilarModulosLocalesParaKernelActual();
+                    candidatosModuloLocal("gfxcsb.ko").into_iter().any(|ko| {
+                        ko.exists()
+                            && Command::new("insmod")
+                                .arg(&ko)
+                                .args([&argOff, "clear=0"])
+                                .status()
+                                .map(|s| s.success())
+                                .unwrap_or(false)
+                    })
                 };
             if !cargado {
                 return Err("no se pudo cargar el modulo gfxcsb".to_string());
