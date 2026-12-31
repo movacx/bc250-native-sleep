@@ -36,6 +36,15 @@
 #include <linux/pci.h>
 #include <linux/suspend.h>
 #include <linux/syscore_ops.h>
+#include <linux/version.h>
+
+#ifndef BC250_PM_SYSCORE_CTX
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+#define BC250_PM_SYSCORE_CTX 1
+#else
+#define BC250_PM_SYSCORE_CTX 0
+#endif
+#endif
 
 static bool fch;
 module_param(fch, bool, 0644);
@@ -244,7 +253,11 @@ static struct notifier_block bc250_pm_nb = {
 	.notifier_call = bc250_pm_pm,
 };
 
+#if BC250_PM_SYSCORE_CTX
 static int bc250_pm_syscore_suspend(void *data)
+#else
+static int bc250_pm_syscore_suspend(void)
+#endif
 {
 	unsigned int i;
 
@@ -263,7 +276,11 @@ static int bc250_pm_syscore_suspend(void *data)
  * The module's first step on the way back: interrupts are off, only the first thread runs. The kernel calls
  * this after every syscore suspend, also around a hibernation image; only a return from S3 is acted on.
  */
+#if BC250_PM_SYSCORE_CTX
 static void bc250_pm_syscore_resume(void *data)
+#else
+static void bc250_pm_syscore_resume(void)
+#endif
 {
 	unsigned int i, n;
 
@@ -304,6 +321,7 @@ static void bc250_pm_syscore_resume(void *data)
 	wdt_seen = readl(wdt_regs);
 }
 
+#if BC250_PM_SYSCORE_CTX
 static const struct syscore_ops bc250_pm_syscore_ops = {
 	.suspend = bc250_pm_syscore_suspend,
 	.resume = bc250_pm_syscore_resume,
@@ -312,6 +330,12 @@ static const struct syscore_ops bc250_pm_syscore_ops = {
 static struct syscore bc250_pm_syscore = {
 	.ops = &bc250_pm_syscore_ops,
 };
+#else
+static struct syscore_ops bc250_pm_syscore_ops = {
+	.suspend = bc250_pm_syscore_suspend,
+	.resume = bc250_pm_syscore_resume,
+};
+#endif
 
 static int __init bc250_pm_init(void)
 {
@@ -327,7 +351,11 @@ static int __init bc250_pm_init(void)
 		return -ENOENT;
 	wdt_regs = ioremap(WDT_REGS, 8);
 	smi_b0 = ioremap(FCH_SMI_B0, 1);
+#if BC250_PM_SYSCORE_CTX
 	register_syscore(&bc250_pm_syscore);
+#else
+	register_syscore_ops(&bc250_pm_syscore_ops);
+#endif
 	register_pm_notifier(&bc250_pm_nb);
 	set_prepare_sleep(bc250_pm_prepare_sleep);
 	pr_info("bc250_pm: loaded: fch=%d gpe=%d gpe_s5=%d rwdt=%u; gpe0 port 0x%lx\n",
@@ -339,7 +367,11 @@ static void __exit bc250_pm_exit(void)
 {
 	set_prepare_sleep(NULL);
 	unregister_pm_notifier(&bc250_pm_nb);
+#if BC250_PM_SYSCORE_CTX
 	unregister_syscore(&bc250_pm_syscore);
+#else
+	unregister_syscore_ops(&bc250_pm_syscore_ops);
+#endif
 	if (wdt_regs)
 		iounmap(wdt_regs);
 	if (smi_b0)

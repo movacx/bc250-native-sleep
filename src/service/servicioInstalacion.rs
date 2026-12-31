@@ -12,7 +12,9 @@ use crate::model::suspension::{
     RUTA_DROPIN_SUSPENDER, RUTA_SERVICIO_ARRANQUE, VERSION,
 };
 use crate::repository::repositorioAcpi::{construirCpioSsdt, SSDT_S3_AML};
-use crate::repository::repositorioArchivos::{cargarConfiguracion, esPlacaBc250, escribirAtomico};
+use crate::repository::repositorioArchivos::{
+    cargarConfiguracion, esPlacaBc250, escribirAtomico, registrarLog,
+};
 use crate::repository::repositorioEfivars::{asegurarParcheDcBtc, restaurarRespaldoDcBtc};
 use crate::repository::repositorioKmod::{
     compilarModulosLocalesParaKernelActual, descargarModulo, escribirParametroBc250Pm,
@@ -63,6 +65,76 @@ impl Drop for GuardiaSteamosSoloLectura {
     fn drop(&mut self) {
         if self.restaurar {
             let _ = Command::new("steamos-readonly").arg("enable").status();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EstadoMontajeBoot {
+    SeparadoSoloLectura,
+    SeparadoEscritura,
+    NoSeparado,
+}
+
+fn estadoMontajeBootDesdeMountinfo(mountinfo: &str) -> EstadoMontajeBoot {
+    let mut estado = EstadoMontajeBoot::NoSeparado;
+    for linea in mountinfo.lines() {
+        let partes: Vec<&str> = linea.split_whitespace().collect();
+        if partes.len() < 7 || partes[4] != "/boot" {
+            continue;
+        }
+        let mountOptsSoloLectura = partes[5].split(',').any(|o| o == "ro");
+        let superOptsSoloLectura = partes
+            .iter()
+            .position(|&p| p == "-")
+            .and_then(|sep| partes.get(sep + 3))
+            .map(|opts| opts.split(',').any(|o| o == "ro"))
+            .unwrap_or(false);
+        estado = if mountOptsSoloLectura || superOptsSoloLectura {
+            EstadoMontajeBoot::SeparadoSoloLectura
+        } else {
+            EstadoMontajeBoot::SeparadoEscritura
+        };
+    }
+    estado
+}
+
+struct GuardiaBootEscritura {
+    restaurar: bool,
+}
+
+impl GuardiaBootEscritura {
+    fn habilitarSiNecesario() -> Result<Self, String> {
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        if estadoMontajeBootDesdeMountinfo(&mountinfo) != EstadoMontajeBoot::SeparadoSoloLectura {
+            return Ok(Self { restaurar: false });
+        }
+        let ok = Command::new("mount")
+            .args(["-o", "remount,rw", "/boot"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return Err(
+                "/boot/bc250-s3.cpio: Read-only file system. No se pudo remontar /boot en modo escritura."
+                    .to_string(),
+            );
+        }
+        Ok(Self { restaurar: true })
+    }
+}
+
+impl Drop for GuardiaBootEscritura {
+    fn drop(&mut self) {
+        if self.restaurar {
+            let ok = Command::new("mount")
+                .args(["-o", "remount,ro", "/boot"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                registrarLog("ADVERTENCIA: no se pudo restaurar /boot a solo lectura tras la operación.");
+            }
         }
     }
 }
@@ -464,6 +536,7 @@ pub fn actualizarEntradaSystemdBoot(contenido: &str) -> Option<String> {
     actualizarEntradaSystemdBootOpciones(contenido, &resumeArgsParaKernel(), true)
 }
 
+#[cfg(test)]
 pub fn actualizarEntradaSystemdBootConResume(contenido: &str, resumeArgs: &str) -> Option<String> {
     actualizarEntradaSystemdBootOpciones(contenido, resumeArgs, true)
 }
@@ -547,11 +620,45 @@ fn actualizarEntradasBlsEnDisco(bytesCpio: &[u8], insertarCpio: bool) -> Result<
     Ok(())
 }
 
+fn entradasBlsRequierenActualizacion(bytesCpio: &[u8], resumeArgs: &str) -> bool {
+    for (raizEsp, dirEntradas) in [
+        ("/boot", "/boot/loader/entries"),
+        ("/efi", "/efi/loader/entries"),
+        ("/boot/efi", "/boot/efi/loader/entries"),
+    ] {
+        let ruta = Path::new(dirEntradas);
+        if !ruta.is_dir() {
+            continue;
+        }
+        let destinoCpio = Path::new(raizEsp).join("bc250-s3.cpio");
+        if fs::read(&destinoCpio).map(|b| b != bytesCpio).unwrap_or(true) {
+            return true;
+        }
+        if let Ok(entradas) = fs::read_dir(ruta) {
+            for entrada in entradas.flatten() {
+                let ep = entrada.path();
+                if ep.extension().and_then(|s| s.to_str()) == Some("conf") {
+                    let contenido = fs::read_to_string(&ep).unwrap_or_default();
+                    if actualizarEntradaSystemdBootOpciones(&contenido, resumeArgs, true).is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn asegurarEntradasBlsOstree() -> Result<(), String> {
     if !Path::new(RUTA_SERVICIO_ARRANQUE).exists() {
         return Ok(());
     }
     let bytesCpio = construirCpioSsdt(SSDT_S3_AML);
+    let resumeArgs = resumeArgsParaKernel();
+    if !entradasBlsRequierenActualizacion(&bytesCpio, &resumeArgs) {
+        return Ok(());
+    }
+    let _guardiaBoot = GuardiaBootEscritura::habilitarSiNecesario()?;
     actualizarEntradasBlsEnDisco(&bytesCpio, true)
 }
 
@@ -604,6 +711,7 @@ fn initramfsToolsTienePrependEarly() -> bool {
 }
 
 fn configurarInitramfsYAcpi(info: &InfoPlataforma) -> Result<(), String> {
+    let _guardiaBoot = GuardiaBootEscritura::habilitarSiNecesario()?;
     let bytesCpio = construirCpioSsdt(SSDT_S3_AML);
     escribirAtomico(&Path::new(DIR_CONFIG).join("acpi/SSDT-S3.aml"), SSDT_S3_AML)?;
     escribirAtomico(Path::new(RUTA_ACPI_CPIO_ETC), &bytesCpio)?;
@@ -818,6 +926,7 @@ pub fn desinstalar() -> Result<Vec<String>, String> {
     exigirRoot()?;
     let info = detectarPlataforma();
     let _guardiaSteamos = GuardiaSteamosSoloLectura::desbloquearSiNecesario(info.familia);
+    let _guardiaBoot = GuardiaBootEscritura::habilitarSiNecesario()?;
 
     let mut mensajes = Vec::new();
     let _ = Command::new("systemctl").args(["disable", "--now", "bc250-native-sleep-boot.service"]).status();
@@ -1013,5 +1122,33 @@ mod pruebas {
         assert!(!actualizado.contains("resume=UUID=999"));
         let restaurado = reemplazarBloqueMarcado(&actualizado, None);
         assert_eq!(restaurado, orig);
+    }
+
+    #[test]
+    fn detecta_montaje_boot_solo_lectura_en_mountinfo() {
+        let bazziteRo = "29 1 0:26 / / rw,relatime shared:1 - btrfs /dev/nvme0n1p3 rw\n\
+                         58 29 259:2 / /boot ro,relatime shared:35 - ext4 /dev/nvme0n1p2 rw,seclabel\n";
+        assert_eq!(
+            estadoMontajeBootDesdeMountinfo(bazziteRo),
+            EstadoMontajeBoot::SeparadoSoloLectura
+        );
+
+        let bazziteRw = "58 29 259:2 / /boot rw,relatime shared:35 - ext4 /dev/nvme0n1p2 rw,seclabel\n";
+        assert_eq!(
+            estadoMontajeBootDesdeMountinfo(bazziteRw),
+            EstadoMontajeBoot::SeparadoEscritura
+        );
+
+        let superRo = "58 29 259:2 / /boot rw,relatime shared:35 - ext4 /dev/nvme0n1p2 ro,seclabel\n";
+        assert_eq!(
+            estadoMontajeBootDesdeMountinfo(superRo),
+            EstadoMontajeBoot::SeparadoSoloLectura
+        );
+
+        let sinBootSeparado = "29 1 0:26 / / rw,relatime shared:1 - btrfs /dev/nvme0n1p3 rw\n";
+        assert_eq!(
+            estadoMontajeBootDesdeMountinfo(sinBootSeparado),
+            EstadoMontajeBoot::NoSeparado
+        );
     }
 }
